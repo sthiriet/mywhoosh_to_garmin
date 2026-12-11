@@ -11,6 +11,7 @@ from typing import Optional
 import requests
 
 LOGIN_URL = "https://services.mywhoosh.com/http-service/api/login"
+REFRESH_URL = "https://services.mywhoosh.com/http-service/api/tokens/generate"
 ACTIVITIES_BASE = "https://service14.mywhoosh.com/v2/"
 
 # Fonction de debug (remplaçable)
@@ -123,10 +124,18 @@ class Activity:
 class Client:
     """Client pour l'API MyWhoosh (authentification + téléchargement d'activités)."""
 
-    def __init__(self, token_dir: Optional[str] = None):
+    def __init__(
+        self,
+        token_dir: Optional[str] = None,
+        email: Optional[str] = None,
+        password: Optional[str] = None,
+    ):
         self._token: str = ""
+        self._refresh_token_value: str = ""
         self._whoosh_id: str = ""
         self._token_dir = token_dir
+        self._email = email if isinstance(email, str) else None
+        self._password = password if isinstance(password, str) else None
         self._session = requests.Session()
         self._timeout = 30
 
@@ -142,6 +151,7 @@ class Client:
             if not data.get("access_token"):
                 return False
             self._token = data["access_token"]
+            self._refresh_token_value = data.get("refresh_token", "")
             self._whoosh_id = data.get("whoosh_id", "")
             return True
         except (json.JSONDecodeError, OSError):
@@ -153,13 +163,19 @@ class Client:
             return
         dir_path = Path(self._token_dir)
         dir_path.mkdir(parents=True, exist_ok=True)
-        data = {"access_token": self._token, "whoosh_id": self._whoosh_id}
+        data = {
+            "access_token": self._token,
+            "refresh_token": self._refresh_token_value,
+            "whoosh_id": self._whoosh_id,
+        }
         token_path = dir_path / "mywhoosh_token.json"
         token_path.write_text(json.dumps(data, indent=2))
         token_path.chmod(0o600)
 
     def login(self, email: str, password: str) -> None:
         """Authentifie l'utilisateur avec email et mot de passe."""
+        self._email = email
+        self._password = password
         payload = {
             "Username": email,
             "Password": password,
@@ -188,6 +204,7 @@ class Client:
             raise PermissionError("login failed: no access token in response")
 
         self._token = access_token
+        self._refresh_token_value = result.get("RefreshToken", "")
         self._whoosh_id = result.get("WhooshId", "")
         self._save_token()
 
@@ -195,27 +212,72 @@ class Client:
     def is_authenticated(self) -> bool:
         return bool(self._token)
 
-    def get_activities(self) -> list[Activity]:
-        """Récupère toutes les activités (paginé, du plus récent au plus ancien)."""
+    def _refresh_access_token(self) -> bool:
+        resp = self._session.get(
+            REFRESH_URL,
+            headers={"Authorization": f"Bearer {self._refresh_token_value}"},
+            timeout=self._timeout,
+        )
+        if 400 <= resp.status_code < 500:
+            return False
+        if resp.status_code >= 500:
+            raise ConnectionError(
+                f"token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            )
+
+        result = resp.json()
+        access_token = result.get("AccessToken", "")
+        if not access_token:
+            return False
+
+        self._token = access_token
+        self._refresh_token_value = result.get(
+            "RefreshToken", self._refresh_token_value
+        )
+        self._save_token()
+        return True
+
+    def _authenticated_post(self, url: str, payload: dict, operation: str):
         if not self._token:
             raise RuntimeError("not authenticated — login first")
 
+        def send():
+            return self._session.post(
+                url,
+                json=payload,
+                headers={"Authorization": f"Bearer {self._token}"},
+                timeout=self._timeout,
+            )
+
+        resp = send()
+        if resp.status_code == 401:
+            refreshed = (
+                self._refresh_access_token() if self._refresh_token_value else False
+            )
+            if not refreshed and self._email and self._password:
+                self.login(self._email, self._password)
+            elif not refreshed:
+                raise ConnectionError(
+                    f"{operation} failed (HTTP 401): MyWhoosh credentials are "
+                    "required because the refresh token is missing or expired"
+                )
+            resp = send()
+
+        if resp.status_code >= 400:
+            raise ConnectionError(
+                f"{operation} failed (HTTP {resp.status_code}): {resp.text[:300]}"
+            )
+        return resp
+
+    def get_activities(self) -> list[Activity]:
+        """Récupère toutes les activités (paginé, du plus récent au plus ancien)."""
         url = ACTIVITIES_BASE + "rider/profile/activities"
         all_activities: list[Activity] = []
         page = 1
 
         while True:
             payload = {"sortDate": "DESC", "page": page}
-            headers = {"Authorization": f"Bearer {self._token}"}
-
-            resp = self._session.post(
-                url, json=payload, headers=headers, timeout=self._timeout
-            )
-
-            if resp.status_code >= 400:
-                raise ConnectionError(
-                    f"fetch activities failed (HTTP {resp.status_code}): {resp.text[:300]}"
-                )
+            resp = self._authenticated_post(url, payload, "fetch activities")
 
             data = resp.json()
             results = data.get("data", {}).get("results", [])
@@ -244,21 +306,9 @@ class Client:
 
     def download_fit_file(self, activity_file_id: str) -> bytes:
         """Télécharge le fichier FIT d'une activité et retourne les octets bruts."""
-        if not self._token:
-            raise RuntimeError("not authenticated — login first")
-
         url = ACTIVITIES_BASE + "rider/profile/download-activity-file"
         payload = {"fileId": activity_file_id}
-        headers = {"Authorization": f"Bearer {self._token}"}
-
-        resp = self._session.post(
-            url, json=payload, headers=headers, timeout=self._timeout
-        )
-
-        if resp.status_code >= 400:
-            raise ConnectionError(
-                f"download failed (HTTP {resp.status_code}): {resp.text[:300]}"
-            )
+        resp = self._authenticated_post(url, payload, "download")
 
         result = resp.json()
         download_url = result.get("data", "")

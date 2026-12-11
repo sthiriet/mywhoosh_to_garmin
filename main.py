@@ -38,7 +38,11 @@ def main():
     serial_number = config["serial_number"]
 
     # MyWhoosh
-    mw = MyWhooshClient(token_dir=token_dir)
+    mw = MyWhooshClient(
+        token_dir=token_dir,
+        email=config.get("mywhoosh_email"),
+        password=config.get("mywhoosh_password"),
+    )
     if not mw.resume():
         mw.login(config["mywhoosh_email"], config["mywhoosh_password"])
 

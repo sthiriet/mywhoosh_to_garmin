@@ -105,7 +105,10 @@ ou un service.
 ```
 
 Au premier lancement, les identifiants peuvent être utilisés pour obtenir les
-jetons. Les lancements suivants utilisent les jetons mis en cache.
+jetons. Les lancements suivants utilisent les jetons mis en cache. Si MyWhoosh
+répond HTTP 401, le programme renouvelle d'abord les jetons avec le refresh
+token. Si ce renouvellement échoue, il se reconnecte une fois avec les
+identifiants de `config.json`, puis réessaie la requête.
 
 Ne partagez jamais `config.json` ni les fichiers OAuth. Ils sont ignorés par
 Git grâce au `.gitignore`.
@@ -172,8 +175,11 @@ programme refuse les valeurs négatives, hors limites ou non numériques.
 
 ### Jetons expirés
 
-Après vérification, supprimez uniquement les jetons concernés puis relancez une
-fois avec les identifiants configurés :
+Après une réponse HTTP 401, le programme tente d'abord le renouvellement du
+jeton MyWhoosh, puis une nouvelle connexion si le refresh token est expiré.
+Cette reconnexion nécessite les identifiants dans `config.json`. Si elle
+échoue, vérifiez ces identifiants puis relancez. Pour Garmin, supprimez
+uniquement les jetons concernés et relancez avec les identifiants configurés :
 
 ```bash
 rm -f mywhoosh_token.json oauth1_token.json oauth2_token.json
